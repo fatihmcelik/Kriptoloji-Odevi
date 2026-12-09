@@ -1,80 +1,157 @@
 package com.kriptoloji.server;
 
 import com.kriptoloji.crypto.AesEngine;
-import com.kriptoloji.crypto.AesPacketHelper;
 import com.kriptoloji.crypto.KeyExchangeAlgorithm;
 import com.kriptoloji.crypto.KeyExchangeService;
 import com.kriptoloji.crypto.ManualAesEngine;
-import java.io.*;
-import java.net.*;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
+import com.kriptoloji.protocol.ProtocolV2;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class Server {
-    private static final int PORT = 5000;
-    private static final byte TYPE_TEXT = 1;
-    private static final byte TYPE_PDF = 2;
-    private static final int MAX_PAYLOAD_SIZE = 50 * 1024 * 1024; // 50 MB sinir
+
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final List<ClientHandler> clients = new CopyOnWriteArrayList<>();
+    private static final Object NAME_LOCK = new Object();
+    private static final AtomicInteger GLOBAL_FORWARD_FILE_ID = new AtomicInteger(1000);
 
     public static void main(String[] args) {
-        System.out.println("[SUNUCU] Port " + PORT + " dinleniyor (GUVENSIZ & GUVENLI MOD HAZIR)...");
-        try (ServerSocket serverSocket = new ServerSocket(PORT)) {
+        int port = ProtocolV2.DEFAULT_PORT;
+        if (args.length > 0) {
+            port = Integer.parseInt(args[0]);
+        }
+
+        log("SUNUCU", "Port " + port + " dinleniyor (Protokol V2 | Parcali PDF + Sifreli ACK + Replay Korumasi)...");
+        try (ServerSocket serverSocket = new ServerSocket(port)) {
             while (true) {
                 Socket socket = serverSocket.accept();
                 ClientHandler handler = new ClientHandler(socket);
-                clients.add(handler);
                 new Thread(handler).start();
             }
         } catch (IOException e) {
-            System.err.println("[HATA] Sunucu baslatilamadi: " + e.getMessage());
+            log("HATA", "Sunucu baslatilamadi: " + e.getMessage());
         }
     }
 
-    static void forwardText(String senderName, byte[] plainPayload, ClientHandler sender) {
-        for (ClientHandler client : clients) {
-            if (client != sender && client.isReady()) {
-                client.sendText(senderName, plainPayload);
+    private static void log(String tag, String message) {
+        String ts = LocalTime.now().format(TIME_FMT);
+        System.out.println("[" + ts + "] [" + tag + "] " + message);
+    }
+
+    private static String assignUniqueName(String requested, ClientHandler self) {
+        String base = (requested == null || requested.isBlank()) ? "Istemci" : requested.trim();
+        synchronized (NAME_LOCK) {
+            String candidate = base;
+            int suffix = 2;
+            while (isNameTaken(candidate, self)) {
+                candidate = base + "_" + suffix++;
+            }
+            self.clientName = candidate;
+            clients.add(self);
+            return candidate;
+        }
+    }
+
+    private static boolean isNameTaken(String name, ClientHandler self) {
+        for (ClientHandler c : clients) {
+            if (c != self && name.equalsIgnoreCase(c.clientName)) {
+                return true;
             }
         }
+        return false;
     }
 
-    static void forwardPdf(String senderName, String fileName, byte[] plainPayload, ClientHandler sender) {
+    private static int forwardText(String senderName, long msgId, String message, ClientHandler sender) {
+        int delivered = 0;
         for (ClientHandler client : clients) {
             if (client != sender && client.isReady()) {
-                client.sendPdf(senderName, fileName, plainPayload);
+                if (client.sendText(senderName, msgId, message)) {
+                    delivered++;
+                }
             }
         }
+        return delivered;
     }
 
-    private static void writeBytes(DataOutputStream out, byte[] data) throws IOException {
-        out.writeInt(data.length);
-        out.write(data);
-    }
-
-    private static byte[] readBytes(DataInputStream in) throws IOException {
-        int len = in.readInt();
-        if (len < 0 || len > MAX_PAYLOAD_SIZE) {
-            throw new IOException("Gecersiz paket boyutu: " + len);
+    private static int forwardPdfFile(
+            String senderName, String fileName, Path savedPath, long totalSize, int totalChunks, ClientHandler sender) {
+        int delivered = 0;
+        int forwardFileId = GLOBAL_FORWARD_FILE_ID.incrementAndGet();
+        for (ClientHandler client : clients) {
+            if (client != sender && client.isReady()) {
+                if (client.sendPdfChunked(senderName, forwardFileId, fileName, savedPath, totalSize, totalChunks)) {
+                    delivered++;
+                }
+            }
         }
-        byte[] data = new byte[len];
-        in.readFully(data);
-        return data;
+        return delivered;
+    }
+
+    private static final class IncomingPdfTransfer {
+        final int fileId;
+        final String safeFileName;
+        final long totalSize;
+        final int totalChunks;
+        final Path tempPath;
+        final OutputStream fileOut;
+        int receivedChunks = 0;
+        long receivedBytes = 0;
+
+        IncomingPdfTransfer(int fileId, String safeFileName, long totalSize, int totalChunks, Path tempPath)
+                throws IOException {
+            this.fileId = fileId;
+            this.safeFileName = safeFileName;
+            this.totalSize = totalSize;
+            this.totalChunks = totalChunks;
+            this.tempPath = tempPath;
+            this.fileOut = new BufferedOutputStream(Files.newOutputStream(tempPath));
+        }
+
+        void abort() {
+            try { fileOut.close(); } catch (IOException ignored) {}
+            try { Files.deleteIfExists(tempPath); } catch (IOException ignored) {}
+        }
     }
 
     private static class ClientHandler implements Runnable {
         private final Socket socket;
+        private final Object writeLock = new Object();
         private final KeyExchangeService keyExchangeService = new KeyExchangeService();
         private final AesEngine decryptEngine = new ManualAesEngine();
         private final AesEngine encryptEngine = new ManualAesEngine();
+        private final AtomicLong sendSeq = new AtomicLong(0);
+        private final Map<Integer, IncomingPdfTransfer> activeTransfers = new HashMap<>();
 
         private DataOutputStream out;
-        private String clientName = "Bilinmeyen";
+        private volatile String clientName = "Bilinmeyen";
         private boolean secureMode = false;
+        private boolean benchmarkOnly = false;
         private byte[] aesKey = null;
+        private long lastAcceptedRecvSeq = 0;
         private volatile boolean ready = false;
 
         ClientHandler(Socket socket) {
@@ -87,133 +164,301 @@ public class Server {
 
         @Override
         public void run() {
+            String ip = socket.getInetAddress().getHostAddress();
             try (
                 DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
                 DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()))
             ) {
                 this.out = dos;
-                this.clientName = in.readUTF();
+
+                String requestedName = ProtocolV2.readString(in);
                 this.secureMode = in.readBoolean();
-                String ip = socket.getInetAddress().getHostAddress();
+                this.benchmarkOnly = in.readBoolean();
+
+                if (benchmarkOnly) {
+                    this.clientName = "BENCHMARK";
+                } else {
+                    assignUniqueName(requestedName, this);
+                }
 
                 if (secureMode) {
-                    String algoName = in.readUTF();
+                    String algoName = ProtocolV2.readString(in);
                     KeyExchangeAlgorithm algorithm = KeyExchangeAlgorithm.valueOf(algoName);
 
-                    // 1. Sunucu (Receiver) anahtar ciftini uretip acik anahtari istemciye gonderir
                     KeyExchangeService.ReceiverSession session = keyExchangeService.initReceiver(algorithm);
-                    writeBytes(out, session.publicBytes);
-                    out.flush();
+                    byte[] signature = ProtocolV2.signHandshakePublicKey(session.publicBytes);
 
-                    // 2. Istemciden (Sender) gelen karsi yaniti alir ve ortak AES-128 anahtarini hesaplar
-                    byte[] clientPayload = readBytes(in);
+                    synchronized (writeLock) {
+                        out.writeDouble(session.keyGenTimeMs);
+                        ProtocolV2.writeBytes(out, session.publicBytes);
+                        ProtocolV2.writeBytes(out, signature);
+                        out.flush();
+                    }
+
+                    byte[] clientPayload = ProtocolV2.readBytes(in);
                     long finishStart = System.nanoTime();
                     this.aesKey = keyExchangeService.finalizeReceiver(session, clientPayload);
                     double finishMs = (System.nanoTime() - finishStart) / 1_000_000.0;
 
-                    int totalHandshakeBytes = session.publicBytes.length + clientPayload.length;
-                    String keyHex = HexFormat.of().withUpperCase().formatHex(this.aesKey);
+                    if (!benchmarkOnly) {
+                        int totalHandshakeBytes = session.publicBytes.length + clientPayload.length;
+                        String keyHex = HexFormat.of().withUpperCase().formatHex(this.aesKey);
+                        log("BAGLANDI - GUVENLI", String.format(
+                                Locale.US,
+                                "%s (%s) | Algoritma: %s | Anahtar Uretim: %.2f ms | Sonlandirma: %.2f ms | Handshake: %d B | AES-128: %s",
+                                clientName, ip, algorithm.getDisplayName(), session.keyGenTimeMs, finishMs, totalHandshakeBytes, keyHex));
+                    }
+                } else if (!benchmarkOnly) {
+                    log("BAGLANDI - GUVENSIZ", clientName + " (" + ip + ")");
+                }
 
-                    System.out.printf(
-                            "[BAGLANDI - GUVENLI] %s (%s) | Algoritma: %s | Anahtar Uretim: %.2f ms | Sonlandirma: %.2f ms | Handshake: %d byte | AES-128: %s%n",
-                            clientName, ip, algorithm.getDisplayName(), session.keyGenTimeMs, finishMs, totalHandshakeBytes, keyHex);
-                } else {
-                    System.out.println("[BAGLANDI - GUVENSIZ] " + clientName + " (" + ip + ")");
+                // El sikisma tamamlandi -> Istemciye (guvenli modda sifreli) Handshake ACK don
+                sendAck(ProtocolV2.TYPE_HANDSHAKE, 0, ProtocolV2.ACK_OK, clientName);
+
+                if (benchmarkOnly) {
+                    return;
                 }
 
                 this.ready = true;
 
                 while (true) {
-                    byte type = in.readByte();
-
-                    if (type == TYPE_TEXT) {
-                        byte[] rawPayload = readBytes(in);
-                        byte[] plainPayload = decryptIfSecure(rawPayload);
-                        String message = new String(plainPayload, StandardCharsets.UTF_8);
-
-                        if (secureMode) {
-                            System.out.println("[METIN - GUVENLI] " + clientName + ": " + message
-                                    + " (Sifreli: " + rawPayload.length + " byte -> Cozuldu: " + plainPayload.length + " byte)");
-                        } else {
-                            System.out.println("[METIN - GUVENSIZ] " + clientName + ": " + message
-                                    + " (" + plainPayload.length + " byte)");
-                        }
-                        forwardText(clientName, plainPayload, this);
-
-                    } else if (type == TYPE_PDF) {
-                        byte[] rawFileName = readBytes(in);
-                        byte[] rawFileBytes = readBytes(in);
-
-                        String origFileName = new String(decryptIfSecure(rawFileName), StandardCharsets.UTF_8);
-                        String safeFileName = Paths.get(origFileName).getFileName().toString();
-                        byte[] plainFileBytes = decryptIfSecure(rawFileBytes);
-
-                        Path saveDir = Paths.get("server_files");
-                        Files.createDirectories(saveDir);
-                        Path savedPath = saveDir.resolve(System.currentTimeMillis() + "_" + safeFileName);
-                        Files.write(savedPath, plainFileBytes);
-
-                        if (secureMode) {
-                            System.out.println("[PDF - GUVENLI] " + clientName + " -> " + safeFileName
-                                    + " (Sifreli: " + rawFileBytes.length + " byte -> Cozuldu: " + plainFileBytes.length
-                                    + " byte) | Kaydedildi: " + savedPath);
-                        } else {
-                            System.out.println("[PDF - GUVENSIZ] " + clientName + " -> " + safeFileName
-                                    + " (" + plainFileBytes.length + " byte) | Kaydedildi: " + savedPath);
-                        }
-                        forwardPdf(clientName, safeFileName, plainFileBytes, this);
+                    ProtocolV2.Frame frame;
+                    try {
+                        frame = ProtocolV2.readFrame(
+                                in, ProtocolV2.DIR_C2S, lastAcceptedRecvSeq, secureMode, decryptEngine, aesKey);
+                        lastAcceptedRecvSeq = frame.seqNo;
+                    } catch (ProtocolV2.ReplayException e) {
+                        log("GUVENLIK IHLALI - REPLAY", clientName + " -> " + e.getMessage());
+                        sendAck(ProtocolV2.TYPE_TEXT, 0, ProtocolV2.ACK_ERROR, "REPLAY REDDI: " + e.getMessage());
+                        continue;
+                    } catch (ProtocolV2.PacketIntegrityException e) {
+                        log("GUVENLIK IHLALI - BUTUNLUK", clientName + " -> " + e.getMessage());
+                        sendAck(ProtocolV2.TYPE_TEXT, 0, ProtocolV2.ACK_ERROR, "BUTUNLUK REDDI: " + e.getMessage());
+                        continue;
                     }
+
+                    handleFrame(frame);
                 }
             } catch (EOFException e) {
-                System.out.println("[AYRILDI] " + clientName);
+                if (!benchmarkOnly) {
+                    log("AYRILDI", clientName);
+                }
             } catch (Exception e) {
-                System.out.println("[BAGLANTI KOPTU] " + clientName + " (" + e.getMessage() + ")");
+                if (!benchmarkOnly) {
+                    log("BAGLANTI KOPTU", clientName + " (" + e.getMessage() + ")");
+                }
             } finally {
                 ready = false;
                 clients.remove(this);
+                for (IncomingPdfTransfer transfer : activeTransfers.values()) {
+                    transfer.abort();
+                }
+                activeTransfers.clear();
                 try { socket.close(); } catch (IOException ignored) {}
             }
         }
 
-        private byte[] decryptIfSecure(byte[] data) throws Exception {
-            if (!secureMode) return data;
-            return AesPacketHelper.decryptWithIv(decryptEngine, data, aesKey);
-        }
+        private void handleFrame(ProtocolV2.Frame frame) throws Exception {
+            try (DataInputStream bodyIn = new DataInputStream(new ByteArrayInputStream(frame.plainBody))) {
+                switch (frame.type) {
+                    case ProtocolV2.TYPE_TEXT -> {
+                        long msgId = bodyIn.readLong();
+                        String message = ProtocolV2.readString(bodyIn);
 
-        private byte[] encryptIfSecure(byte[] data) throws Exception {
-            if (!secureMode) return data;
-            return AesPacketHelper.encryptWithIv(encryptEngine, data, aesKey);
-        }
+                        if (message.isBlank()) {
+                            sendAck(ProtocolV2.TYPE_TEXT, msgId, ProtocolV2.ACK_ERROR, "Bos mesaj reddedildi.");
+                            return;
+                        }
 
-        synchronized void sendText(String senderName, byte[] plainPayload) {
-            try {
-                if (!ready || out == null) return;
-                byte[] senderBytes = encryptIfSecure(senderName.getBytes(StandardCharsets.UTF_8));
-                byte[] payloadBytes = encryptIfSecure(plainPayload);
+                        if (secureMode) {
+                            log("METIN - GUVENLI", clientName + " [seq=" + frame.seqNo + "]: " + message
+                                    + " (Sifreli: " + frame.wireBody.length + " B -> Cozuldu: " + frame.plainBody.length + " B)");
+                        } else {
+                            log("METIN - GUVENSIZ", clientName + " [seq=" + frame.seqNo + "]: " + message);
+                        }
 
-                out.writeByte(TYPE_TEXT);
-                writeBytes(out, senderBytes);
-                writeBytes(out, payloadBytes);
-                out.flush();
-            } catch (Exception e) {
-                System.err.println("[ILETIM HATASI] " + clientName + ": " + e.getMessage());
+                        int delivered = forwardText(clientName, msgId, message, this);
+                        if (delivered > 0) {
+                            sendAck(ProtocolV2.TYPE_TEXT, msgId, ProtocolV2.ACK_OK,
+                                    "Mesaj teslim edildi (" + delivered + " istemci)");
+                        } else {
+                            sendAck(ProtocolV2.TYPE_TEXT, msgId, ProtocolV2.ACK_NO_RECIPIENT,
+                                    "Sunucu aldi, baska bagli istemci yok.");
+                        }
+                    }
+
+                    case ProtocolV2.TYPE_PDF_START -> {
+                        int fileId = bodyIn.readInt();
+                        String origFileName = ProtocolV2.readString(bodyIn);
+                        long totalSize = bodyIn.readLong();
+                        int totalChunks = bodyIn.readInt();
+
+                        String safeFileName = Paths.get(origFileName).getFileName().toString();
+                        if (!safeFileName.toLowerCase(Locale.ROOT).endsWith(".pdf")
+                                || totalSize <= 0
+                                || totalSize > ProtocolV2.MAX_PDF_SIZE
+                                || totalChunks <= 0) {
+                            sendAck(ProtocolV2.TYPE_PDF_START, fileId, ProtocolV2.ACK_ERROR,
+                                    "Gecersiz PDF dosyasi veya boyut siniri asildi.");
+                            return;
+                        }
+
+                        Path saveDir = Paths.get("server_files");
+                        Files.createDirectories(saveDir);
+                        Path tempPath = saveDir.resolve("tmp_" + System.currentTimeMillis() + "_" + fileId + ".part");
+
+                        IncomingPdfTransfer old = activeTransfers.put(
+                                fileId, new IncomingPdfTransfer(fileId, safeFileName, totalSize, totalChunks, tempPath));
+                        if (old != null) {
+                            old.abort();
+                        }
+
+                        log("PDF BASLADI", clientName + " -> " + safeFileName + " (" + totalSize + " B, " + totalChunks + " parca)");
+                    }
+
+                    case ProtocolV2.TYPE_PDF_CHUNK -> {
+                        int fileId = bodyIn.readInt();
+                        int chunkIndex = bodyIn.readInt();
+                        byte[] chunkData = ProtocolV2.readBytes(bodyIn);
+
+                        IncomingPdfTransfer transfer = activeTransfers.get(fileId);
+                        if (transfer == null) {
+                            sendAck(ProtocolV2.TYPE_PDF_CHUNK, fileId, ProtocolV2.ACK_ERROR, "Aktif PDF transferi bulunamadi.");
+                            return;
+                        }
+                        if (chunkIndex != transfer.receivedChunks
+                                || transfer.receivedBytes + chunkData.length > transfer.totalSize) {
+                            transfer.abort();
+                            activeTransfers.remove(fileId);
+                            sendAck(ProtocolV2.TYPE_PDF_CHUNK, fileId, ProtocolV2.ACK_ERROR, "PDF parca sirasi veya boyutu bozuk.");
+                            return;
+                        }
+
+                        transfer.fileOut.write(chunkData);
+                        transfer.receivedChunks++;
+                        transfer.receivedBytes += chunkData.length;
+                    }
+
+                    case ProtocolV2.TYPE_PDF_END -> {
+                        int fileId = bodyIn.readInt();
+                        int expectedChunks = bodyIn.readInt();
+
+                        IncomingPdfTransfer transfer = activeTransfers.remove(fileId);
+                        if (transfer == null) {
+                            sendAck(ProtocolV2.TYPE_PDF_END, fileId, ProtocolV2.ACK_ERROR, "Tamamlanacak PDF bulunamadi.");
+                            return;
+                        }
+                        if (transfer.receivedChunks != expectedChunks || transfer.receivedBytes != transfer.totalSize) {
+                            transfer.abort();
+                            sendAck(ProtocolV2.TYPE_PDF_END, fileId, ProtocolV2.ACK_ERROR, "PDF eksik parca nedeniyle iptal edildi.");
+                            return;
+                        }
+
+                        transfer.fileOut.flush();
+                        transfer.fileOut.close();
+
+                        Path finalPath = transfer.tempPath.getParent()
+                                .resolve(System.currentTimeMillis() + "_" + transfer.safeFileName);
+                        Files.move(transfer.tempPath, finalPath, StandardCopyOption.REPLACE_EXISTING);
+
+                        log(secureMode ? "PDF - GUVENLI" : "PDF - GUVENSIZ",
+                                clientName + " -> " + transfer.safeFileName
+                                        + " (" + transfer.totalSize + " B, " + transfer.totalChunks + " parca) | Kaydedildi: " + finalPath);
+
+                        int delivered = forwardPdfFile(
+                                clientName, transfer.safeFileName, finalPath, transfer.totalSize, transfer.totalChunks, this);
+
+                        if (delivered > 0) {
+                            sendAck(ProtocolV2.TYPE_PDF_END, fileId, ProtocolV2.ACK_OK,
+                                    transfer.safeFileName + " teslim edildi (" + delivered + " istemci)");
+                        } else {
+                            sendAck(ProtocolV2.TYPE_PDF_END, fileId, ProtocolV2.ACK_NO_RECIPIENT,
+                                    transfer.safeFileName + " sunucuya kaydedildi, baska bagli istemci yok.");
+                        }
+                    }
+
+                    default -> log("UYARI", clientName + " bilinmeyen paket tipi gonderdi: " + frame.type);
+                }
             }
         }
 
-        synchronized void sendPdf(String senderName, String fileName, byte[] plainPayload) {
-            try {
-                if (!ready || out == null) return;
-                byte[] senderBytes = encryptIfSecure(senderName.getBytes(StandardCharsets.UTF_8));
-                byte[] fileNameBytes = encryptIfSecure(fileName.getBytes(StandardCharsets.UTF_8));
-                byte[] payloadBytes = encryptIfSecure(plainPayload);
+        private void sendFrame(byte type, byte[] plainBody) throws Exception {
+            synchronized (writeLock) {
+                if (out == null) return;
+                long seq = sendSeq.incrementAndGet();
+                ProtocolV2.writeFrame(
+                        out, type, seq, ProtocolV2.DIR_S2C, plainBody, secureMode, encryptEngine, aesKey, false);
+            }
+        }
 
-                out.writeByte(TYPE_PDF);
-                writeBytes(out, senderBytes);
-                writeBytes(out, fileNameBytes);
-                writeBytes(out, payloadBytes);
-                out.flush();
+        private void sendAck(byte refType, long refId, byte status, String message) {
+            try {
+                byte[] ackBody = ProtocolV2.encodeAck(refType, refId, status, message);
+                sendFrame(ProtocolV2.TYPE_ACK, ackBody);
             } catch (Exception e) {
-                System.err.println("[PDF ILETIM HATASI] " + clientName + ": " + e.getMessage());
+                log("ACK HATASI", clientName + ": " + e.getMessage());
+            }
+        }
+
+        boolean sendText(String senderName, long msgId, String message) {
+            try {
+                if (!ready) return false;
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                try (DataOutputStream dos = new DataOutputStream(baos)) {
+                    ProtocolV2.writeString(dos, senderName);
+                    dos.writeLong(msgId);
+                    ProtocolV2.writeString(dos, message);
+                }
+                sendFrame(ProtocolV2.TYPE_TEXT, baos.toByteArray());
+                return true;
+            } catch (Exception e) {
+                log("ILETIM HATASI", clientName + ": " + e.getMessage());
+                return false;
+            }
+        }
+
+        boolean sendPdfChunked(
+                String senderName, int fileId, String fileName, Path savedPath, long totalSize, int totalChunks) {
+            try {
+                if (!ready) return false;
+
+                ByteArrayOutputStream startBaos = new ByteArrayOutputStream();
+                try (DataOutputStream dos = new DataOutputStream(startBaos)) {
+                    ProtocolV2.writeString(dos, senderName);
+                    dos.writeInt(fileId);
+                    ProtocolV2.writeString(dos, fileName);
+                    dos.writeLong(totalSize);
+                    dos.writeInt(totalChunks);
+                }
+                sendFrame(ProtocolV2.TYPE_PDF_START, startBaos.toByteArray());
+
+                byte[] buffer = new byte[ProtocolV2.CHUNK_SIZE];
+                int chunkIndex = 0;
+                try (InputStream fis = new BufferedInputStream(Files.newInputStream(savedPath))) {
+                    int read;
+                    while ((read = fis.read(buffer)) != -1) {
+                        byte[] chunk = (read == buffer.length) ? buffer : java.util.Arrays.copyOf(buffer, read);
+                        ByteArrayOutputStream chunkBaos = new ByteArrayOutputStream();
+                        try (DataOutputStream dos = new DataOutputStream(chunkBaos)) {
+                            dos.writeInt(fileId);
+                            dos.writeInt(chunkIndex);
+                            ProtocolV2.writeBytes(dos, chunk);
+                        }
+                        sendFrame(ProtocolV2.TYPE_PDF_CHUNK, chunkBaos.toByteArray());
+                        chunkIndex++;
+                    }
+                }
+
+                ByteArrayOutputStream endBaos = new ByteArrayOutputStream();
+                try (DataOutputStream dos = new DataOutputStream(endBaos)) {
+                    dos.writeInt(fileId);
+                    dos.writeInt(chunkIndex);
+                }
+                sendFrame(ProtocolV2.TYPE_PDF_END, endBaos.toByteArray());
+                return true;
+            } catch (Exception e) {
+                log("PDF ILETIM HATASI", clientName + ": " + e.getMessage());
+                return false;
             }
         }
     }

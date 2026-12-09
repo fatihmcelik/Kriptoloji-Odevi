@@ -1,32 +1,48 @@
 package com.kriptoloji.client;
 
 import com.kriptoloji.crypto.AesEngine;
-import com.kriptoloji.crypto.AesPacketHelper;
 import com.kriptoloji.crypto.KeyExchangeAlgorithm;
 import com.kriptoloji.crypto.KeyExchangeService;
 import com.kriptoloji.crypto.ManualAesEngine;
+import com.kriptoloji.protocol.ProtocolV2;
 import com.kriptoloji.ui.ClientUI;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.Socket;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
 
-    private static final byte TYPE_TEXT = 1;
-    private static final byte TYPE_PDF = 2;
-    private static final int MAX_PAYLOAD_SIZE = 50 * 1024 * 1024;
-
     private final ClientUI ui;
     private final Object writeLock = new Object();
+    private final AtomicLong sendSeq = new AtomicLong(0);
+    private final AtomicLong nextMsgId = new AtomicLong(0);
+    private final AtomicInteger nextFileId = new AtomicInteger(0);
+    private final AtomicBoolean tamperNextPacket = new AtomicBoolean(false);
+    private final Map<Integer, IncomingPdfState> incomingPdfs = new HashMap<>();
+
+    private Supplier<AesEngine> aesEngineFactory = ManualAesEngine::new;
+    private BiConsumer<Integer, String> progressListener;
 
     private Socket socket;
     private DataOutputStream out;
@@ -36,9 +52,56 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
     private byte[] sessionAesKey;
     private boolean secureMode;
     private String clientName;
+    private long lastAcceptedRecvSeq = 0;
 
     public SocketClientBridge(ClientUI ui) {
         this.ui = ui;
+    }
+
+    
+
+    public void setAesEngineFactory(Supplier<AesEngine> factory) {
+        if (factory != null) {
+            this.aesEngineFactory = factory;
+        }
+    }
+
+    public void setProgressListener(BiConsumer<Integer, String> listener) {
+        this.progressListener = listener;
+    }
+
+    public void setTamperNextPacket(boolean tamper) {
+        this.tamperNextPacket.set(tamper);
+    }
+
+    public String getAssignedClientName() {
+        return clientName;
+    }
+
+    private static final class IncomingPdfState {
+        final String sender;
+        final String safeFileName;
+        final long totalSize;
+        final int totalChunks;
+        final Path tempPath;
+        final OutputStream fileOut;
+        int receivedChunks = 0;
+        long receivedBytes = 0;
+
+        IncomingPdfState(String sender, String safeFileName, long totalSize, int totalChunks, Path tempPath)
+                throws IOException {
+            this.sender = sender;
+            this.safeFileName = safeFileName;
+            this.totalSize = totalSize;
+            this.totalChunks = totalChunks;
+            this.tempPath = tempPath;
+            this.fileOut = new BufferedOutputStream(Files.newOutputStream(tempPath));
+        }
+
+        void abort() {
+            try { fileOut.close(); } catch (IOException ignored) {}
+            try { Files.deleteIfExists(tempPath); } catch (IOException ignored) {}
+        }
     }
 
     @Override
@@ -49,89 +112,220 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
             boolean secureMode,
             KeyExchangeAlgorithm algorithm) throws Exception {
 
-        this.clientName = (clientName == null || clientName.isBlank()) ? "Istemci" : clientName.trim();
+        String requestedName = (clientName == null || clientName.isBlank()) ? "Istemci" : clientName.trim();
+        this.clientName = requestedName;
         this.secureMode = secureMode;
+        this.sendSeq.set(0);
+        this.lastAcceptedRecvSeq = 0;
+        this.tamperNextPacket.set(false);
 
         socket = new Socket(host, port);
         out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
         in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
 
+        double handshakeMs = 0.0;
+        int totalHandshakeBytes = 0;
+        String keyHex = "Yok (Açık Metin)";
+
         synchronized (writeLock) {
-            out.writeUTF(this.clientName);
+            ProtocolV2.writeString(out, requestedName);
             out.writeBoolean(secureMode);
+            out.writeBoolean(false); // benchmarkOnly = false
 
             if (secureMode) {
-                out.writeUTF(algorithm.name());
+                long hsStart = System.nanoTime();
+                ProtocolV2.writeString(out, algorithm.name());
                 out.flush();
 
-                byte[] serverPublicBytes = readBytes(in);
+                double serverKeyGenMs = in.readDouble();
+                byte[] serverPublicBytes = ProtocolV2.readBytes(in);
+                byte[] serverSignatureBytes = ProtocolV2.readBytes(in);
+
+                if (!ProtocolV2.verifyHandshakePublicKey(serverPublicBytes, serverSignatureBytes)) {
+                    disconnect();
+                    throw new SecurityException("Sunucu PQC dijital imzasi dogrulanamadi (MITM suphesi)!");
+                }
 
                 KeyExchangeService keyExchangeService = new KeyExchangeService();
                 KeyExchangeService.SenderResponse response =
                         keyExchangeService.processSender(algorithm, serverPublicBytes);
                 this.sessionAesKey = response.aesKey;
 
-                writeBytes(out, response.payloadBytes);
+                ProtocolV2.writeBytes(out, response.payloadBytes);
                 out.flush();
 
-                this.sendEngine = new ManualAesEngine();
-                this.recvEngine = new ManualAesEngine();
+                this.sendEngine = aesEngineFactory.get();
+                this.recvEngine = aesEngineFactory.get();
 
-                startIncomingListener();
+                // Sunucunun sifreli Handshake ACK onayini bekle
+                ProtocolV2.Frame ackFrame = ProtocolV2.readFrame(
+                        in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, true, recvEngine, sessionAesKey);
+                lastAcceptedRecvSeq = ackFrame.seqNo;
+                processHandshakeAck(ackFrame, requestedName);
 
-                int totalBytes = serverPublicBytes.length + response.payloadBytes.length;
-                String keyHex = HexFormat.of().withUpperCase().formatHex(sessionAesKey);
-                return new ClientUI.HandshakeMetrics(keyHex, response.exchangeTimeMs, totalBytes);
+                handshakeMs = (System.nanoTime() - hsStart) / 1_000_000.0;
+                totalHandshakeBytes = serverPublicBytes.length + response.payloadBytes.length;
+                keyHex = HexFormat.of().withUpperCase().formatHex(sessionAesKey);
+
+                ui.appendPacketLog(String.format(
+                        Locale.US,
+                        "ACK [HANDSHAKE ✓] -> Sunucu Anahtar Uretim: %.2f ms | Ag El Sikisma: %.2f ms | Imza: %d B",
+                        serverKeyGenMs, handshakeMs, serverSignatureBytes.length));
             } else {
                 out.flush();
                 this.sessionAesKey = null;
                 this.sendEngine = null;
                 this.recvEngine = null;
 
-                startIncomingListener();
-                return new ClientUI.HandshakeMetrics("Yok (Açık Metin)", 0.0, 0);
+                ProtocolV2.Frame ackFrame = ProtocolV2.readFrame(
+                        in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, false, null, null);
+                lastAcceptedRecvSeq = ackFrame.seqNo;
+                processHandshakeAck(ackFrame, requestedName);
+                ui.appendPacketLog("ACK [HANDSHAKE ✓] -> Guvensiz oturum sunucu tarafindan onaylandi.");
+            }
+        }
+
+        startIncomingListener();
+        return new ClientUI.HandshakeMetrics(keyHex, handshakeMs, totalHandshakeBytes);
+    }
+
+    private void processHandshakeAck(ProtocolV2.Frame ackFrame, String requestedName) throws IOException {
+        if (ackFrame.type != ProtocolV2.TYPE_ACK) {
+            throw new IOException("El sikisma ACK paketi beklenirken farkli paket geldi.");
+        }
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(ackFrame.plainBody))) {
+            dis.readByte(); // refType
+            dis.readLong(); // refId
+            byte status = dis.readByte();
+            String assignedName = ProtocolV2.readString(dis);
+            if (status != ProtocolV2.ACK_OK) {
+                throw new IOException("Sunucu baglantiyi reddetti: " + assignedName);
+            }
+            this.clientName = assignedName;
+            if (!assignedName.equals(requestedName)) {
+                ui.appendIncomingMessage("Sistem", "Ayni isimde istemci oldugu icin adiniz [" + assignedName + "] yapildi.");
             }
         }
     }
 
     @Override
     public void sendMessage(String message) throws Exception {
-        byte[] plainBytes = message.getBytes(StandardCharsets.UTF_8);
-        byte[] payloadBytes = encryptIfSecure(sendEngine, plainBytes);
-
-        synchronized (writeLock) {
-            out.writeByte(TYPE_TEXT);
-            writeBytes(out, payloadBytes);
-            out.flush();
+        if (message == null || message.isBlank()) {
+            return;
+        }
+        long msgId = nextMsgId.incrementAndGet();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream dos = new DataOutputStream(baos)) {
+            dos.writeLong(msgId);
+            ProtocolV2.writeString(dos, message);
         }
 
-        if (secureMode) {
-            ui.appendPacketLog("TX [AES-128 ŞİFRELİ METİN] -> Boyut: " + payloadBytes.length
-                    + " B | Şifreli Veri: " + formatCipherPreview(payloadBytes));
+        boolean tamper = tamperNextPacket.getAndSet(false);
+        byte[] wireBody;
+        long seq;
+        synchronized (writeLock) {
+            seq = sendSeq.incrementAndGet();
+            wireBody = ProtocolV2.writeFrame(
+                    out, ProtocolV2.TYPE_TEXT, seq, ProtocolV2.DIR_C2S,
+                    baos.toByteArray(), secureMode, sendEngine, sessionAesKey, tamper);
+        }
+
+        if (tamper) {
+            ui.appendPacketLog("TX [1-BIT KURCALAMA TESTI] seq=" + seq + " -> Bozulmus paket gonderildi (" + wireBody.length + " B)");
+        } else if (secureMode) {
+            ui.appendPacketLog("TX [AES-128 METIN] seq=" + seq + " | Boyut: " + wireBody.length
+                    + " B | Hex: " + formatCipherPreview(wireBody));
         } else {
-            ui.appendPacketLog("TX [DÜZ METİN] -> Boyut: " + payloadBytes.length + " B | Veri: " + message);
+            ui.appendPacketLog("TX [DUZ METIN] seq=" + seq + " | Veri: " + message);
         }
     }
 
     @Override
     public void sendPdf(File pdfFile, byte[] fileBytes) throws Exception {
-        byte[] fileNameBytes = encryptIfSecure(
-                sendEngine, pdfFile.getName().getBytes(StandardCharsets.UTF_8));
-        byte[] payloadBytes = encryptIfSecure(sendEngine, fileBytes);
-
-        synchronized (writeLock) {
-            out.writeByte(TYPE_PDF);
-            writeBytes(out, fileNameBytes);
-            writeBytes(out, payloadBytes);
-            out.flush();
+        if (fileBytes == null || fileBytes.length == 0) {
+            throw new IllegalArgumentException("Bos PDF dosyasi gonderilemez.");
+        }
+        if (fileBytes.length > ProtocolV2.MAX_PDF_SIZE) {
+            throw new IllegalArgumentException("PDF boyutu 50 MB sinirini asiyor.");
+        }
+        if (!pdfFile.getName().toLowerCase(Locale.ROOT).endsWith(".pdf")) {
+            throw new IllegalArgumentException("Yalnizca .pdf uzantili dosyalar desteklenir.");
         }
 
+        int fileId = nextFileId.incrementAndGet();
+        int totalChunks = (int) ((fileBytes.length + ProtocolV2.CHUNK_SIZE - 1L) / ProtocolV2.CHUNK_SIZE);
+        boolean tamperFirstChunk = tamperNextPacket.getAndSet(false);
+
+        notifyProgress(0, "PDF gonderiliyor: " + pdfFile.getName());
+
+        // 1. TYPE_PDF_START
+        ByteArrayOutputStream startBaos = new ByteArrayOutputStream();
+        try (DataOutputStream dos = new DataOutputStream(startBaos)) {
+            dos.writeInt(fileId);
+            ProtocolV2.writeString(dos, pdfFile.getName());
+            dos.writeLong(fileBytes.length);
+            dos.writeInt(totalChunks);
+        }
+        synchronized (writeLock) {
+            long seq = sendSeq.incrementAndGet();
+            ProtocolV2.writeFrame(
+                    out, ProtocolV2.TYPE_PDF_START, seq, ProtocolV2.DIR_C2S,
+                    startBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, false);
+        }
+
+        // 2. 64 KB Parcalar (TYPE_PDF_CHUNK)
+        byte[] firstChunkWirePreview = null;
+        long totalWireBytes = 0;
+        for (int i = 0; i < totalChunks; i++) {
+            int offset = i * ProtocolV2.CHUNK_SIZE;
+            int len = Math.min(ProtocolV2.CHUNK_SIZE, fileBytes.length - offset);
+            byte[] slice = Arrays.copyOfRange(fileBytes, offset, offset + len);
+
+            ByteArrayOutputStream chunkBaos = new ByteArrayOutputStream();
+            try (DataOutputStream dos = new DataOutputStream(chunkBaos)) {
+                dos.writeInt(fileId);
+                dos.writeInt(i);
+                ProtocolV2.writeBytes(dos, slice);
+            }
+
+            boolean tamperNow = (i == 0 && tamperFirstChunk);
+            byte[] wire;
+            synchronized (writeLock) {
+                long seq = sendSeq.incrementAndGet();
+                wire = ProtocolV2.writeFrame(
+                        out, ProtocolV2.TYPE_PDF_CHUNK, seq, ProtocolV2.DIR_C2S,
+                        chunkBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, tamperNow);
+            }
+            totalWireBytes += wire.length;
+            if (i == 0) {
+                firstChunkWirePreview = wire;
+            }
+            int pct = (int) (((i + 1) * 100L) / totalChunks);
+            notifyProgress(pct, "PDF parca " + (i + 1) + "/" + totalChunks);
+        }
+
+        // 3. TYPE_PDF_END
+        ByteArrayOutputStream endBaos = new ByteArrayOutputStream();
+        try (DataOutputStream dos = new DataOutputStream(endBaos)) {
+            dos.writeInt(fileId);
+            dos.writeInt(totalChunks);
+        }
+        synchronized (writeLock) {
+            long seq = sendSeq.incrementAndGet();
+            ProtocolV2.writeFrame(
+                    out, ProtocolV2.TYPE_PDF_END, seq, ProtocolV2.DIR_C2S,
+                    endBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, false);
+        }
+
+        notifyProgress(100, "PDF aktarimi tamamlandi");
+
         if (secureMode) {
-            ui.appendPacketLog("TX [AES-128 ŞİFRELİ PDF] -> " + pdfFile.getName()
-                    + " | Ham: " + fileBytes.length + " B -> Şifreli: " + payloadBytes.length
-                    + " B | Başlık Hex: " + formatCipherPreview(payloadBytes));
+            ui.appendPacketLog("TX [AES-128 PARCALI PDF] -> " + pdfFile.getName()
+                    + " | " + totalChunks + "x64KB | Ham: " + fileBytes.length + " B -> Sifreli: " + totalWireBytes
+                    + " B | Ilk Parca Hex: " + formatCipherPreview(firstChunkWirePreview));
         } else {
-            ui.appendPacketLog("TX [AÇIK PDF] -> " + pdfFile.getName() + " (" + fileBytes.length + " B)");
+            ui.appendPacketLog("TX [ACIK PARCALI PDF] -> " + pdfFile.getName()
+                    + " (" + fileBytes.length + " B, " + totalChunks + " parca)");
         }
     }
 
@@ -149,45 +343,23 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
         Thread listener = new Thread(() -> {
             try {
                 while (socket != null && !socket.isClosed()) {
-                    byte type = in.readByte();
-                    byte[] rawSender = readBytes(in);
-                    String sender = new String(decryptIfSecure(recvEngine, rawSender), StandardCharsets.UTF_8);
-
-                    if (type == TYPE_TEXT) {
-                        byte[] rawPayload = readBytes(in);
-                        byte[] plainPayload = decryptIfSecure(recvEngine, rawPayload);
-                        String msg = new String(plainPayload, StandardCharsets.UTF_8);
-
-                        ui.appendIncomingMessage(sender, msg);
-                        if (secureMode) {
-                            ui.appendPacketLog("RX [AES-128 ŞİFRELİ METİN] (" + sender + ") -> "
-                                    + rawPayload.length + " B | Şifreli: " + formatCipherPreview(rawPayload));
-                        } else {
-                            ui.appendPacketLog("RX [DÜZ METİN] (" + sender + ") -> " + msg);
-                        }
-
-                    } else if (type == TYPE_PDF) {
-                        byte[] rawFileName = readBytes(in);
-                        byte[] rawFileBytes = readBytes(in);
-
-                        String origFileName = new String(
-                                decryptIfSecure(recvEngine, rawFileName), StandardCharsets.UTF_8);
-                        String safeFileName = Paths.get(origFileName).getFileName().toString();
-                        byte[] plainFileBytes = decryptIfSecure(recvEngine, rawFileBytes);
-
-                        Path outDir = Paths.get("received_" + clientName);
-                        Files.createDirectories(outDir);
-                        Path outFile = outDir.resolve(safeFileName);
-                        Files.write(outFile, plainFileBytes);
-
-                        ui.appendIncomingMessage(sender + " [PDF]",
-                                safeFileName + " (" + plainFileBytes.length + " byte) -> Kaydedildi: "
-                                        + outFile.toAbsolutePath());
-                        ui.appendPacketLog("RX [" + (secureMode ? "AES-128 ŞİFRELİ PDF" : "AÇIK PDF")
-                                + "] (" + sender + ") -> " + safeFileName + " (" + rawFileBytes.length + " B)");
+                    ProtocolV2.Frame frame;
+                    try {
+                        frame = ProtocolV2.readFrame(
+                                in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, secureMode, recvEngine, sessionAesKey);
+                        lastAcceptedRecvSeq = frame.seqNo;
+                    } catch (ProtocolV2.ReplayException | ProtocolV2.PacketIntegrityException secEx) {
+                        ui.appendPacketLog("GUVENLIK UYARISI -> " + secEx.getMessage());
+                        continue;
                     }
+
+                    handleIncomingFrame(frame);
                 }
             } catch (Exception e) {
+                for (IncomingPdfState st : incomingPdfs.values()) {
+                    st.abort();
+                }
+                incomingPdfs.clear();
                 ui.onRemoteDisconnected();
             }
         });
@@ -195,40 +367,121 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
         listener.start();
     }
 
-    private byte[] encryptIfSecure(AesEngine engine, byte[] data) throws Exception {
-        if (!secureMode) {
-            return data;
+    private void handleIncomingFrame(ProtocolV2.Frame frame) throws IOException {
+        try (DataInputStream bodyIn = new DataInputStream(new ByteArrayInputStream(frame.plainBody))) {
+            switch (frame.type) {
+                case ProtocolV2.TYPE_TEXT -> {
+                    String sender = ProtocolV2.readString(bodyIn);
+                    bodyIn.readLong(); // msgId
+                    String msg = ProtocolV2.readString(bodyIn);
+
+                    ui.appendIncomingMessage(sender, msg);
+                    if (secureMode) {
+                        ui.appendPacketLog("RX [AES-128 METIN] seq=" + frame.seqNo + " (" + sender + ") -> "
+                                + frame.wireBody.length + " B | Hex: " + formatCipherPreview(frame.wireBody));
+                    } else {
+                        ui.appendPacketLog("RX [DUZ METIN] seq=" + frame.seqNo + " (" + sender + ") -> " + msg);
+                    }
+                }
+
+                case ProtocolV2.TYPE_PDF_START -> {
+                    String sender = ProtocolV2.readString(bodyIn);
+                    int fileId = bodyIn.readInt();
+                    String origFileName = ProtocolV2.readString(bodyIn);
+                    long totalSize = bodyIn.readLong();
+                    int totalChunks = bodyIn.readInt();
+
+                    String safeFileName = Paths.get(origFileName).getFileName().toString();
+                    Path outDir = Paths.get("received_" + clientName);
+                    Files.createDirectories(outDir);
+                    Path tempPath = outDir.resolve("tmp_" + fileId + "_" + safeFileName + ".part");
+
+                    IncomingPdfState old = incomingPdfs.put(
+                            fileId, new IncomingPdfState(sender, safeFileName, totalSize, totalChunks, tempPath));
+                    if (old != null) {
+                        old.abort();
+                    }
+                    notifyProgress(0, "PDF aliniyor: " + safeFileName);
+                }
+
+                case ProtocolV2.TYPE_PDF_CHUNK -> {
+                    int fileId = bodyIn.readInt();
+                    int chunkIndex = bodyIn.readInt();
+                    byte[] chunk = ProtocolV2.readBytes(bodyIn);
+
+                    IncomingPdfState st = incomingPdfs.get(fileId);
+                    if (st == null || chunkIndex != st.receivedChunks) {
+                        if (st != null) {
+                            st.abort();
+                            incomingPdfs.remove(fileId);
+                        }
+                        ui.appendPacketLog("RX [PDF HATA] Bozuk veya sirasiz parca alindi.");
+                        return;
+                    }
+                    st.fileOut.write(chunk);
+                    st.receivedChunks++;
+                    st.receivedBytes += chunk.length;
+                    int pct = (int) ((st.receivedChunks * 100L) / Math.max(1, st.totalChunks));
+                    notifyProgress(pct, "Aliniyor: " + st.safeFileName + " (" + st.receivedChunks + "/" + st.totalChunks + ")");
+                }
+
+                case ProtocolV2.TYPE_PDF_END -> {
+                    int fileId = bodyIn.readInt();
+                    int expectedChunks = bodyIn.readInt();
+
+                    IncomingPdfState st = incomingPdfs.remove(fileId);
+                    if (st == null || st.receivedChunks != expectedChunks || st.receivedBytes != st.totalSize) {
+                        if (st != null) st.abort();
+                        ui.appendPacketLog("RX [PDF HATA] Eksik parca nedeniyle PDF iptal edildi.");
+                        return;
+                    }
+
+                    st.fileOut.flush();
+                    st.fileOut.close();
+                    Path finalPath = st.tempPath.getParent().resolve(st.safeFileName);
+                    Files.move(st.tempPath, finalPath, StandardCopyOption.REPLACE_EXISTING);
+
+                    notifyProgress(100, "PDF kaydedildi: " + st.safeFileName);
+                    ui.appendIncomingMessage(st.sender + " [PDF]",
+                            st.safeFileName + " (" + st.totalSize + " byte, " + st.totalChunks
+                                    + " parca) -> Kaydedildi: " + finalPath.toAbsolutePath());
+                    ui.appendPacketLog("RX [" + (secureMode ? "AES-128 PARCALI PDF" : "ACIK PARCALI PDF")
+                            + "] (" + st.sender + ") -> " + st.safeFileName + " (" + st.totalSize + " B)");
+                }
+
+                case ProtocolV2.TYPE_ACK -> {
+                    byte refType = bodyIn.readByte();
+                    long refId = bodyIn.readLong();
+                    byte status = bodyIn.readByte();
+                    String detail = ProtocolV2.readString(bodyIn);
+
+                    if (status == ProtocolV2.ACK_OK) {
+                        ui.appendPacketLog("ACK [✓] (tip=" + refType + ", id=" + refId + ") -> " + detail);
+                    } else if (status == ProtocolV2.ACK_NO_RECIPIENT) {
+                        ui.appendPacketLog("ACK [!] -> " + detail);
+                        ui.appendIncomingMessage("Sistem [ACK]", detail);
+                    } else {
+                        ui.appendPacketLog("ACK [✗ RED] -> " + detail);
+                        ui.appendIncomingMessage("Sistem [GUVENLIK]", detail);
+                    }
+                }
+
+                default -> ui.appendPacketLog("RX [BILINMEYEN PAKET] tip=" + frame.type);
+            }
         }
-        return AesPacketHelper.encryptWithIv(engine, data, sessionAesKey);
     }
 
-    private byte[] decryptIfSecure(AesEngine engine, byte[] data) throws Exception {
-        if (!secureMode) {
-            return data;
+    private void notifyProgress(int percent, String text) {
+        if (progressListener != null) {
+            progressListener.accept(percent, text);
         }
-        return AesPacketHelper.decryptWithIv(engine, data, sessionAesKey);
     }
 
     private static String formatCipherPreview(byte[] data) {
+        if (data == null || data.length == 0) return "-";
         int previewLen = Math.min(data.length, 24);
-        byte[] slice = new byte[previewLen];
-        System.arraycopy(data, 0, slice, 0, previewLen);
+        byte[] slice = Arrays.copyOf(data, previewLen);
         String hex = HexFormat.of().withUpperCase().formatHex(slice);
         return data.length > previewLen ? hex + "... (" + data.length + " B)" : hex;
-    }
-
-    private static void writeBytes(DataOutputStream out, byte[] data) throws IOException {
-        out.writeInt(data.length);
-        out.write(data);
-    }
-
-    private static byte[] readBytes(DataInputStream in) throws IOException {
-        int len = in.readInt();
-        if (len < 0 || len > MAX_PAYLOAD_SIZE) {
-            throw new IOException("Geçersiz paket boyutu: " + len);
-        }
-        byte[] data = new byte[len];
-        in.readFully(data);
-        return data;
     }
 }
