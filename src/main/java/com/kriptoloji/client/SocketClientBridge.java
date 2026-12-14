@@ -43,6 +43,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
 
     private Supplier<AesEngine> aesEngineFactory = ManualAesEngine::new;
     private BiConsumer<Integer, String> progressListener;
+    private volatile boolean pqcSignatureEnabled = true;
 
     private Socket socket;
     private DataOutputStream out;
@@ -58,8 +59,6 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
         this.ui = ui;
     }
 
-    
-
     public void setAesEngineFactory(Supplier<AesEngine> factory) {
         if (factory != null) {
             this.aesEngineFactory = factory;
@@ -72,6 +71,10 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
 
     public void setTamperNextPacket(boolean tamper) {
         this.tamperNextPacket.set(tamper);
+    }
+
+    public void setPqcSignatureEnabled(boolean enabled) {
+        this.pqcSignatureEnabled = enabled;
     }
 
     public String getAssignedClientName() {
@@ -130,7 +133,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
         synchronized (writeLock) {
             ProtocolV2.writeString(out, requestedName);
             out.writeBoolean(secureMode);
-            out.writeBoolean(false); // benchmarkOnly = false
+            out.writeBoolean(false);
 
             if (secureMode) {
                 long hsStart = System.nanoTime();
@@ -141,9 +144,11 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 byte[] serverPublicBytes = ProtocolV2.readBytes(in);
                 byte[] serverSignatureBytes = ProtocolV2.readBytes(in);
 
-                if (!ProtocolV2.verifyHandshakePublicKey(serverPublicBytes, serverSignatureBytes)) {
-                    disconnect();
-                    throw new SecurityException("Sunucu PQC dijital imzasi dogrulanamadi (MITM suphesi)!");
+                if (pqcSignatureEnabled) {
+                    if (!ProtocolV2.verifyHandshakePublicKey(serverPublicBytes, serverSignatureBytes)) {
+                        disconnect();
+                        throw new SecurityException("Sunucu PQC dijital imzasi dogrulanamadi (MITM suphesi)!");
+                    }
                 }
 
                 KeyExchangeService keyExchangeService = new KeyExchangeService();
@@ -157,20 +162,25 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 this.sendEngine = aesEngineFactory.get();
                 this.recvEngine = aesEngineFactory.get();
 
-                // Sunucunun sifreli Handshake ACK onayini bekle
                 ProtocolV2.Frame ackFrame = ProtocolV2.readFrame(
                         in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, true, recvEngine, sessionAesKey);
                 lastAcceptedRecvSeq = ackFrame.seqNo;
                 processHandshakeAck(ackFrame, requestedName);
 
                 handshakeMs = (System.nanoTime() - hsStart) / 1_000_000.0;
-                totalHandshakeBytes = serverPublicBytes.length + response.payloadBytes.length;
+                int sigUsedBytes = pqcSignatureEnabled ? serverSignatureBytes.length : 0;
+                totalHandshakeBytes = serverPublicBytes.length + response.payloadBytes.length + sigUsedBytes;
                 keyHex = HexFormat.of().withUpperCase().formatHex(sessionAesKey);
+
+                String sigInfo = pqcSignatureEnabled
+                        ? "Dilithium3 Imza: " + serverSignatureBytes.length + " B (Dogrulandi)"
+                        : "PQC Imza: Devre Disi";
 
                 ui.appendPacketLog(String.format(
                         Locale.US,
-                        "ACK [HANDSHAKE ✓] -> Sunucu Anahtar Uretim: %.2f ms | Ag El Sikisma: %.2f ms | Imza: %d B",
-                        serverKeyGenMs, handshakeMs, serverSignatureBytes.length));
+                        "ACK [HANDSHAKE ✓] -> Sunucu Uretim: %.2f ms | Ag El Sikisma: %.2f ms | %s",
+                        serverKeyGenMs, handshakeMs, sigInfo));
+                ui.updateAckStatus(true, "El sıkışma onaylandı (" + this.clientName + ")");
             } else {
                 out.flush();
                 this.sessionAesKey = null;
@@ -182,6 +192,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 lastAcceptedRecvSeq = ackFrame.seqNo;
                 processHandshakeAck(ackFrame, requestedName);
                 ui.appendPacketLog("ACK [HANDSHAKE ✓] -> Guvensiz oturum sunucu tarafindan onaylandi.");
+                ui.updateAckStatus(true, "Güvensiz oturum onaylandı (" + this.clientName + ")");
             }
         }
 
@@ -194,8 +205,8 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
             throw new IOException("El sikisma ACK paketi beklenirken farkli paket geldi.");
         }
         try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(ackFrame.plainBody))) {
-            dis.readByte(); // refType
-            dis.readLong(); // refId
+            dis.readByte();
+            dis.readLong();
             byte status = dis.readByte();
             String assignedName = ProtocolV2.readString(dis);
             if (status != ProtocolV2.ACK_OK) {
@@ -256,9 +267,8 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
         int totalChunks = (int) ((fileBytes.length + ProtocolV2.CHUNK_SIZE - 1L) / ProtocolV2.CHUNK_SIZE);
         boolean tamperFirstChunk = tamperNextPacket.getAndSet(false);
 
-        notifyProgress(0, "PDF gonderiliyor: " + pdfFile.getName());
+        notifyProgress(0, "PDF gönderiliyor: " + pdfFile.getName());
 
-        // 1. TYPE_PDF_START
         ByteArrayOutputStream startBaos = new ByteArrayOutputStream();
         try (DataOutputStream dos = new DataOutputStream(startBaos)) {
             dos.writeInt(fileId);
@@ -273,7 +283,6 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                     startBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, false);
         }
 
-        // 2. 64 KB Parcalar (TYPE_PDF_CHUNK)
         byte[] firstChunkWirePreview = null;
         long totalWireBytes = 0;
         for (int i = 0; i < totalChunks; i++) {
@@ -301,10 +310,9 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 firstChunkWirePreview = wire;
             }
             int pct = (int) (((i + 1) * 100L) / totalChunks);
-            notifyProgress(pct, "PDF parca " + (i + 1) + "/" + totalChunks);
+            notifyProgress(pct, "PDF parça " + (i + 1) + "/" + totalChunks + " (%" + pct + ")");
         }
 
-        // 3. TYPE_PDF_END
         ByteArrayOutputStream endBaos = new ByteArrayOutputStream();
         try (DataOutputStream dos = new DataOutputStream(endBaos)) {
             dos.writeInt(fileId);
@@ -317,7 +325,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                     endBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, false);
         }
 
-        notifyProgress(100, "PDF aktarimi tamamlandi");
+        notifyProgress(100, "PDF aktarımı tamamlandı (%100)");
 
         if (secureMode) {
             ui.appendPacketLog("TX [AES-128 PARCALI PDF] -> " + pdfFile.getName()
@@ -350,6 +358,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                         lastAcceptedRecvSeq = frame.seqNo;
                     } catch (ProtocolV2.ReplayException | ProtocolV2.PacketIntegrityException secEx) {
                         ui.appendPacketLog("GUVENLIK UYARISI -> " + secEx.getMessage());
+                        ui.updateAckStatus(false, secEx.getMessage());
                         continue;
                     }
 
@@ -372,7 +381,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
             switch (frame.type) {
                 case ProtocolV2.TYPE_TEXT -> {
                     String sender = ProtocolV2.readString(bodyIn);
-                    bodyIn.readLong(); // msgId
+                    bodyIn.readLong();
                     String msg = ProtocolV2.readString(bodyIn);
 
                     ui.appendIncomingMessage(sender, msg);
@@ -401,7 +410,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                     if (old != null) {
                         old.abort();
                     }
-                    notifyProgress(0, "PDF aliniyor: " + safeFileName);
+                    notifyProgress(0, "PDF alınıyor: " + safeFileName);
                 }
 
                 case ProtocolV2.TYPE_PDF_CHUNK -> {
@@ -422,7 +431,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                     st.receivedChunks++;
                     st.receivedBytes += chunk.length;
                     int pct = (int) ((st.receivedChunks * 100L) / Math.max(1, st.totalChunks));
-                    notifyProgress(pct, "Aliniyor: " + st.safeFileName + " (" + st.receivedChunks + "/" + st.totalChunks + ")");
+                    notifyProgress(pct, "Alınıyor: " + st.safeFileName + " (" + st.receivedChunks + "/" + st.totalChunks + ")");
                 }
 
                 case ProtocolV2.TYPE_PDF_END -> {
@@ -457,12 +466,15 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
 
                     if (status == ProtocolV2.ACK_OK) {
                         ui.appendPacketLog("ACK [✓] (tip=" + refType + ", id=" + refId + ") -> " + detail);
+                        ui.updateAckStatus(true, detail);
                     } else if (status == ProtocolV2.ACK_NO_RECIPIENT) {
                         ui.appendPacketLog("ACK [!] -> " + detail);
                         ui.appendIncomingMessage("Sistem [ACK]", detail);
+                        ui.updateAckStatus(true, detail);
                     } else {
                         ui.appendPacketLog("ACK [✗ RED] -> " + detail);
                         ui.appendIncomingMessage("Sistem [GUVENLIK]", detail);
+                        ui.updateAckStatus(false, detail);
                     }
                 }
 

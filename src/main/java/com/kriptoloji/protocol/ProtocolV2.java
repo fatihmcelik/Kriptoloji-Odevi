@@ -2,6 +2,7 @@ package com.kriptoloji.protocol;
 
 import com.kriptoloji.crypto.AesEngine;
 import com.kriptoloji.crypto.AesPacketHelper;
+import com.kriptoloji.crypto.PqcSignatureService;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -11,11 +12,11 @@ import java.nio.charset.StandardCharsets;
 public final class ProtocolV2 {
 
     public static final int DEFAULT_PORT = 5000;
-    public static final int CHUNK_SIZE = 64 * 1024; // 64 KB PDF parcasi
-    public static final int MAX_FRAME_SIZE = 2 * 1024 * 1024; // 2 MB tek cerceve siniri
-    public static final long MAX_PDF_SIZE = 50L * 1024 * 1024; // 50 MB PDF siniri
+    public static final int CHUNK_SIZE = 64 * 1024; 
+    public static final int MAX_FRAME_SIZE = 2 * 1024 * 1024; 
+    public static final long MAX_PDF_SIZE = 50L * 1024 * 1024; 
 
-    // Paket Tipleri
+    
     public static final byte TYPE_HANDSHAKE = 0;
     public static final byte TYPE_TEXT = 1;
     public static final byte TYPE_PDF_START = 2;
@@ -23,7 +24,7 @@ public final class ProtocolV2 {
     public static final byte TYPE_PDF_END = 4;
     public static final byte TYPE_ACK = 5;
 
-    // Yon Sabitleri (Yansitma saldirisini engellemek icin)
+    
     public static final byte DIR_C2S = 1;
     public static final byte DIR_S2C = 2;
 
@@ -161,13 +162,11 @@ public final class ProtocolV2 {
     
 
     public static byte[] signHandshakePublicKey(byte[] serverPublicBytes) {
-       
-        return new byte[0];
+        return PqcSignatureService.sign(serverPublicBytes);
     }
 
     public static boolean verifyHandshakePublicKey(byte[] serverPublicBytes, byte[] signatureBytes) {
-
-        return true;
+        return PqcSignatureService.verify(serverPublicBytes, signatureBytes);
     }
 
    
