@@ -1,6 +1,7 @@
 package com.kriptoloji.server;
 
 import com.kriptoloji.crypto.AesEngine;
+import com.kriptoloji.crypto.KeyDerivationService;
 import com.kriptoloji.crypto.KeyExchangeAlgorithm;
 import com.kriptoloji.crypto.KeyExchangeService;
 import com.kriptoloji.crypto.ManualAesEngine;
@@ -45,7 +46,7 @@ public class Server {
             port = Integer.parseInt(args[0]);
         }
 
-        log("SUNUCU", "Port " + port + " dinleniyor (Protokol V2 | Parcali PDF + Sifreli ACK + Replay Korumasi)...");
+        log("SUNUCU", "Port " + port + " dinleniyor (Protokol V2 | HKDF + HMAC-SHA256 + Dilithium3 + Parcali PDF + ACK)...");
         try (ServerSocket serverSocket = new ServerSocket(port)) {
             while (true) {
                 Socket socket = serverSocket.accept();
@@ -112,7 +113,6 @@ public class Server {
     }
 
     private static final class IncomingPdfTransfer {
-        final int fileId;
         final String safeFileName;
         final long totalSize;
         final int totalChunks;
@@ -121,9 +121,8 @@ public class Server {
         int receivedChunks = 0;
         long receivedBytes = 0;
 
-        IncomingPdfTransfer(int fileId, String safeFileName, long totalSize, int totalChunks, Path tempPath)
+        IncomingPdfTransfer(String safeFileName, long totalSize, int totalChunks, Path tempPath)
                 throws IOException {
-            this.fileId = fileId;
             this.safeFileName = safeFileName;
             this.totalSize = totalSize;
             this.totalChunks = totalChunks;
@@ -150,7 +149,7 @@ public class Server {
         private volatile String clientName = "Bilinmeyen";
         private boolean secureMode = false;
         private boolean benchmarkOnly = false;
-        private byte[] aesKey = null;
+        private KeyDerivationService.SessionKeys sessionKeys = null;
         private long lastAcceptedRecvSeq = 0;
         private volatile boolean ready = false;
 
@@ -197,22 +196,26 @@ public class Server {
 
                     byte[] clientPayload = ProtocolV2.readBytes(in);
                     long finishStart = System.nanoTime();
-                    this.aesKey = keyExchangeService.finalizeReceiver(session, clientPayload);
+                    byte[] sharedSecret = keyExchangeService.finalizeReceiver(session, clientPayload);
+                    this.sessionKeys = KeyDerivationService.deriveSessionKeys(sharedSecret);
                     double finishMs = (System.nanoTime() - finishStart) / 1_000_000.0;
 
                     if (!benchmarkOnly) {
                         int totalHandshakeBytes = session.publicBytes.length + clientPayload.length;
-                        String keyHex = HexFormat.of().withUpperCase().formatHex(this.aesKey);
+                        String keyHex = HexFormat.of().withUpperCase().formatHex(sharedSecret);
                         log("BAGLANDI - GUVENLI", String.format(
                                 Locale.US,
-                                "%s (%s) | Algoritma: %s | Anahtar Uretim: %.2f ms | Sonlandirma: %.2f ms | Handshake: %d B | AES-128: %s",
-                                clientName, ip, algorithm.getDisplayName(), session.keyGenTimeMs, finishMs, totalHandshakeBytes, keyHex));
+                                "%s (%s) | Algoritma: %s | Anahtar Uretim: %.2f ms | Sonlandirma: %.2f ms | Handshake: %d B | Imza: %d B | Ortak Sir: %s | HKDF+HMAC Aktif",
+                                clientName, ip, algorithm.getDisplayName(), session.keyGenTimeMs, finishMs,
+                                totalHandshakeBytes, signature.length, keyHex));
                     }
-                } else if (!benchmarkOnly) {
-                    log("BAGLANDI - GUVENSIZ", clientName + " (" + ip + ")");
+                } else {
+                    this.sessionKeys = null;
+                    if (!benchmarkOnly) {
+                        log("BAGLANDI - GUVENSIZ", clientName + " (" + ip + ")");
+                    }
                 }
 
-                // El sikisma tamamlandi -> Istemciye (guvenli modda sifreli) Handshake ACK don
                 sendAck(ProtocolV2.TYPE_HANDSHAKE, 0, ProtocolV2.ACK_OK, clientName);
 
                 if (benchmarkOnly) {
@@ -225,15 +228,15 @@ public class Server {
                     ProtocolV2.Frame frame;
                     try {
                         frame = ProtocolV2.readFrame(
-                                in, ProtocolV2.DIR_C2S, lastAcceptedRecvSeq, secureMode, decryptEngine, aesKey);
+                                in, ProtocolV2.DIR_C2S, lastAcceptedRecvSeq, secureMode, decryptEngine, sessionKeys);
                         lastAcceptedRecvSeq = frame.seqNo;
                     } catch (ProtocolV2.ReplayException e) {
                         log("GUVENLIK IHLALI - REPLAY", clientName + " -> " + e.getMessage());
                         sendAck(ProtocolV2.TYPE_TEXT, 0, ProtocolV2.ACK_ERROR, "REPLAY REDDI: " + e.getMessage());
                         continue;
                     } catch (ProtocolV2.PacketIntegrityException e) {
-                        log("GUVENLIK IHLALI - BUTUNLUK", clientName + " -> " + e.getMessage());
-                        sendAck(ProtocolV2.TYPE_TEXT, 0, ProtocolV2.ACK_ERROR, "BUTUNLUK REDDI: " + e.getMessage());
+                        log("GUVENLIK IHLALI - HMAC/BUTUNLUK", clientName + " -> " + e.getMessage());
+                        sendAck(ProtocolV2.TYPE_TEXT, 0, ProtocolV2.ACK_ERROR, "HMAC REDDI: " + e.getMessage());
                         continue;
                     }
 
@@ -271,8 +274,8 @@ public class Server {
                         }
 
                         if (secureMode) {
-                            log("METIN - GUVENLI", clientName + " [seq=" + frame.seqNo + "]: " + message
-                                    + " (Sifreli: " + frame.wireBody.length + " B -> Cozuldu: " + frame.plainBody.length + " B)");
+                            log("METIN - GUVENLI", clientName + " [seq=" + frame.seqNo + ", HMAC=" + frame.macLength + "B ✓]: "
+                                    + message + " (Paket: " + frame.wireBody.length + " B -> Cozuldu: " + frame.plainBody.length + " B)");
                         } else {
                             log("METIN - GUVENSIZ", clientName + " [seq=" + frame.seqNo + "]: " + message);
                         }
@@ -308,7 +311,7 @@ public class Server {
                         Path tempPath = saveDir.resolve("tmp_" + System.currentTimeMillis() + "_" + fileId + ".part");
 
                         IncomingPdfTransfer old = activeTransfers.put(
-                                fileId, new IncomingPdfTransfer(fileId, safeFileName, totalSize, totalChunks, tempPath));
+                                fileId, new IncomingPdfTransfer(safeFileName, totalSize, totalChunks, tempPath));
                         if (old != null) {
                             old.abort();
                         }
@@ -361,7 +364,7 @@ public class Server {
                                 .resolve(System.currentTimeMillis() + "_" + transfer.safeFileName);
                         Files.move(transfer.tempPath, finalPath, StandardCopyOption.REPLACE_EXISTING);
 
-                        log(secureMode ? "PDF - GUVENLI" : "PDF - GUVENSIZ",
+                        log(secureMode ? "PDF - GUVENLI (HMAC ✓)" : "PDF - GUVENSIZ",
                                 clientName + " -> " + transfer.safeFileName
                                         + " (" + transfer.totalSize + " B, " + transfer.totalChunks + " parca) | Kaydedildi: " + finalPath);
 
@@ -387,7 +390,7 @@ public class Server {
                 if (out == null) return;
                 long seq = sendSeq.incrementAndGet();
                 ProtocolV2.writeFrame(
-                        out, type, seq, ProtocolV2.DIR_S2C, plainBody, secureMode, encryptEngine, aesKey, false);
+                        out, type, seq, ProtocolV2.DIR_S2C, plainBody, secureMode, encryptEngine, sessionKeys, false);
             }
         }
 
