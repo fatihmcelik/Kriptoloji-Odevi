@@ -1,6 +1,7 @@
 package com.kriptoloji.client;
 
 import com.kriptoloji.crypto.AesEngine;
+import com.kriptoloji.crypto.KeyDerivationService;
 import com.kriptoloji.crypto.KeyExchangeAlgorithm;
 import com.kriptoloji.crypto.KeyExchangeService;
 import com.kriptoloji.crypto.ManualAesEngine;
@@ -50,7 +51,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
     private DataInputStream in;
     private AesEngine sendEngine;
     private AesEngine recvEngine;
-    private byte[] sessionAesKey;
+    private KeyDerivationService.SessionKeys sessionKeys;
     private boolean secureMode;
     private String clientName;
     private long lastAcceptedRecvSeq = 0;
@@ -154,7 +155,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 KeyExchangeService keyExchangeService = new KeyExchangeService();
                 KeyExchangeService.SenderResponse response =
                         keyExchangeService.processSender(algorithm, serverPublicBytes);
-                this.sessionAesKey = response.aesKey;
+                this.sessionKeys = KeyDerivationService.deriveSessionKeys(response.aesKey);
 
                 ProtocolV2.writeBytes(out, response.payloadBytes);
                 out.flush();
@@ -163,14 +164,14 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 this.recvEngine = aesEngineFactory.get();
 
                 ProtocolV2.Frame ackFrame = ProtocolV2.readFrame(
-                        in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, true, recvEngine, sessionAesKey);
+                        in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, true, recvEngine, sessionKeys);
                 lastAcceptedRecvSeq = ackFrame.seqNo;
                 processHandshakeAck(ackFrame, requestedName);
 
                 handshakeMs = (System.nanoTime() - hsStart) / 1_000_000.0;
                 int sigUsedBytes = pqcSignatureEnabled ? serverSignatureBytes.length : 0;
                 totalHandshakeBytes = serverPublicBytes.length + response.payloadBytes.length + sigUsedBytes;
-                keyHex = HexFormat.of().withUpperCase().formatHex(sessionAesKey);
+                keyHex = HexFormat.of().withUpperCase().formatHex(response.aesKey);
 
                 String sigInfo = pqcSignatureEnabled
                         ? "Dilithium3 Imza: " + serverSignatureBytes.length + " B (Dogrulandi)"
@@ -178,17 +179,17 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
 
                 ui.appendPacketLog(String.format(
                         Locale.US,
-                        "ACK [HANDSHAKE ✓] -> Sunucu Uretim: %.2f ms | Ag El Sikisma: %.2f ms | %s",
+                        "ACK [HANDSHAKE ✓] -> Sunucu Uretim: %.2f ms | Ag El Sikisma: %.2f ms | %s | HKDF 4-Anahtar + HMAC-SHA256 Aktif",
                         serverKeyGenMs, handshakeMs, sigInfo));
                 ui.updateAckStatus(true, "El sıkışma onaylandı (" + this.clientName + ")");
             } else {
                 out.flush();
-                this.sessionAesKey = null;
+                this.sessionKeys = null;
                 this.sendEngine = null;
                 this.recvEngine = null;
 
                 ProtocolV2.Frame ackFrame = ProtocolV2.readFrame(
-                        in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, false, null, null);
+                        in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, false, null, sessionKeys);
                 lastAcceptedRecvSeq = ackFrame.seqNo;
                 processHandshakeAck(ackFrame, requestedName);
                 ui.appendPacketLog("ACK [HANDSHAKE ✓] -> Guvensiz oturum sunucu tarafindan onaylandi.");
@@ -238,13 +239,13 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
             seq = sendSeq.incrementAndGet();
             wireBody = ProtocolV2.writeFrame(
                     out, ProtocolV2.TYPE_TEXT, seq, ProtocolV2.DIR_C2S,
-                    baos.toByteArray(), secureMode, sendEngine, sessionAesKey, tamper);
+                    baos.toByteArray(), secureMode, sendEngine, sessionKeys, tamper);
         }
 
         if (tamper) {
-            ui.appendPacketLog("TX [1-BIT KURCALAMA TESTI] seq=" + seq + " -> Bozulmus paket gonderildi (" + wireBody.length + " B)");
+            ui.appendPacketLog("TX [1-BIT KURCALAMA TESTI] seq=" + seq + " -> Bozulmus AES+HMAC paketi gonderildi (" + wireBody.length + " B)");
         } else if (secureMode) {
-            ui.appendPacketLog("TX [AES-128 METIN] seq=" + seq + " | Boyut: " + wireBody.length
+            ui.appendPacketLog("TX [AES-128 + HMAC-SHA256 METIN] seq=" + seq + " | Boyut: " + wireBody.length
                     + " B | Hex: " + formatCipherPreview(wireBody));
         } else {
             ui.appendPacketLog("TX [DUZ METIN] seq=" + seq + " | Veri: " + message);
@@ -280,7 +281,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
             long seq = sendSeq.incrementAndGet();
             ProtocolV2.writeFrame(
                     out, ProtocolV2.TYPE_PDF_START, seq, ProtocolV2.DIR_C2S,
-                    startBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, false);
+                    startBaos.toByteArray(), secureMode, sendEngine, sessionKeys, false);
         }
 
         byte[] firstChunkWirePreview = null;
@@ -303,7 +304,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                 long seq = sendSeq.incrementAndGet();
                 wire = ProtocolV2.writeFrame(
                         out, ProtocolV2.TYPE_PDF_CHUNK, seq, ProtocolV2.DIR_C2S,
-                        chunkBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, tamperNow);
+                        chunkBaos.toByteArray(), secureMode, sendEngine, sessionKeys, tamperNow);
             }
             totalWireBytes += wire.length;
             if (i == 0) {
@@ -322,14 +323,14 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
             long seq = sendSeq.incrementAndGet();
             ProtocolV2.writeFrame(
                     out, ProtocolV2.TYPE_PDF_END, seq, ProtocolV2.DIR_C2S,
-                    endBaos.toByteArray(), secureMode, sendEngine, sessionAesKey, false);
+                    endBaos.toByteArray(), secureMode, sendEngine, sessionKeys, false);
         }
 
         notifyProgress(100, "PDF aktarımı tamamlandı (%100)");
 
         if (secureMode) {
-            ui.appendPacketLog("TX [AES-128 PARCALI PDF] -> " + pdfFile.getName()
-                    + " | " + totalChunks + "x64KB | Ham: " + fileBytes.length + " B -> Sifreli: " + totalWireBytes
+            ui.appendPacketLog("TX [AES-128 + HMAC PARCALI PDF] -> " + pdfFile.getName()
+                    + " | " + totalChunks + "x64KB | Ham: " + fileBytes.length + " B -> Paket: " + totalWireBytes
                     + " B | Ilk Parca Hex: " + formatCipherPreview(firstChunkWirePreview));
         } else {
             ui.appendPacketLog("TX [ACIK PARCALI PDF] -> " + pdfFile.getName()
@@ -354,7 +355,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                     ProtocolV2.Frame frame;
                     try {
                         frame = ProtocolV2.readFrame(
-                                in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, secureMode, recvEngine, sessionAesKey);
+                                in, ProtocolV2.DIR_S2C, lastAcceptedRecvSeq, secureMode, recvEngine, sessionKeys);
                         lastAcceptedRecvSeq = frame.seqNo;
                     } catch (ProtocolV2.ReplayException | ProtocolV2.PacketIntegrityException secEx) {
                         ui.appendPacketLog("GUVENLIK UYARISI -> " + secEx.getMessage());
@@ -386,7 +387,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
 
                     ui.appendIncomingMessage(sender, msg);
                     if (secureMode) {
-                        ui.appendPacketLog("RX [AES-128 METIN] seq=" + frame.seqNo + " (" + sender + ") -> "
+                        ui.appendPacketLog("RX [AES-128 + HMAC ✓ METIN] seq=" + frame.seqNo + " (" + sender + ") -> "
                                 + frame.wireBody.length + " B | Hex: " + formatCipherPreview(frame.wireBody));
                     } else {
                         ui.appendPacketLog("RX [DUZ METIN] seq=" + frame.seqNo + " (" + sender + ") -> " + msg);
@@ -454,7 +455,7 @@ public class SocketClientBridge implements ClientUI.ClientNetworkBridge {
                     ui.appendIncomingMessage(st.sender + " [PDF]",
                             st.safeFileName + " (" + st.totalSize + " byte, " + st.totalChunks
                                     + " parca) -> Kaydedildi: " + finalPath.toAbsolutePath());
-                    ui.appendPacketLog("RX [" + (secureMode ? "AES-128 PARCALI PDF" : "ACIK PARCALI PDF")
+                    ui.appendPacketLog("RX [" + (secureMode ? "AES-128 + HMAC ✓ PARCALI PDF" : "ACIK PARCALI PDF")
                             + "] (" + st.sender + ") -> " + st.safeFileName + " (" + st.totalSize + " B)");
                 }
 
